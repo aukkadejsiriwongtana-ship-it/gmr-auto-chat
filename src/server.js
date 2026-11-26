@@ -525,7 +525,7 @@ async function startManychatCompletedPaymentUtilityFlow({
       }),
     },
     {
-      attempts: 2,
+      attempts: 1,
       timeoutMs: 15000,
       label: "MANYCHAT COMPLETED PAYMENT UTILITY FLOW",
     }
@@ -30301,6 +30301,39 @@ results.push({
 //     MARK_PAID
 // =========================================================
 
+// V2.2.56 — Only a real inbound message can establish a normal Messenger window.
+// A 23-hour conservative threshold leaves room for processing delays.
+async function getFacebookPaymentMessagingWindow(customerId) {
+  const checkedAt = new Date().toISOString();
+  const { data, error } = await supabase
+    .from("gmr_messages")
+    .select("created_at")
+    .eq("customer_id", customerId)
+    .eq("direction", "inbound")
+    .order("created_at", { ascending: false })
+    .limit(1);
+
+  if (error) {
+    console.warn("GMR PAYMENT MESSAGING WINDOW LOOKUP FAILED:", {
+      customerId,
+      error: error.message || String(error),
+    });
+    return { normalAllowed: false, reason: "INBOUND_LOOKUP_FAILED", checkedAt,
+      lastInboundAt: null, elapsedHours: null };
+  }
+
+  const lastInboundAt = data?.[0]?.created_at || null;
+  const inboundMs = Date.parse(lastInboundAt || "");
+  const elapsedHours = Number.isFinite(inboundMs)
+    ? (Date.now() - inboundMs) / 3600000 : null;
+  const normalAllowed = elapsedHours !== null &&
+    elapsedHours >= 0 && elapsedHours < 23;
+
+  return { normalAllowed,
+    reason: normalAllowed ? "RECENT_INBOUND" : "WINDOW_UNKNOWN_OR_EXPIRED",
+    checkedAt, lastInboundAt, elapsedHours };
+}
+
 app.post("/sheet-control", async (req, res) => {
   try {
     const {
@@ -31324,27 +31357,52 @@ if (
         normalizedCustomerPlatform === "facebook_en"
       ) {
         let normalFacebookSendError = null;
+        const messagingWindow = await getFacebookPaymentMessagingWindow(customer.id);
+        console.log("GMR PAYMENT MESSAGING WINDOW DECISION:", {
+          jobId: job.id,
+          customerId: customer.id,
+          platform: normalizedCustomerPlatform,
+          lastInboundAt: messagingWindow.lastInboundAt,
+          elapsedHours: messagingWindow.elapsedHours,
+          normalAllowed: messagingWindow.normalAllowed,
+          reason: messagingWindow.reason,
+        });
 
-        // Keep the current UX whenever Meta still allows a normal message:
-        // payment text + actual QR image.
-        try {
-          await sendMessageToCustomer({
-            platform: customer.platform,
-            platformUserId: customer.platform_user_id,
-            text: botReply,
-            imageUrl: paymentCurrency === "THB" ? thbPaymentQrUrl : "",
-          });
+        // Send normal text + QR only when there is a fresh inbound message.
+        // Some ManyChat sendContent calls report HTTP 200 even though the
+        // message is not visible in Messenger when outside the 24h window.
+        if (messagingWindow.normalAllowed) {
+          try {
+            await sendMessageToCustomer({
+              platform: customer.platform,
+              platformUserId: customer.platform_user_id,
+              text: botReply,
+              imageUrl: paymentCurrency === "THB" ? thbPaymentQrUrl : "",
+            });
 
-          customerNotificationTransport = "manychat_content";
-        } catch (facebookSendError) {
-          normalFacebookSendError =
-            facebookSendError?.message || String(facebookSendError);
+            customerNotificationTransport = "manychat_content_api_accepted";
+          } catch (facebookSendError) {
+            normalFacebookSendError =
+              facebookSendError?.message || String(facebookSendError);
 
-          console.warn("MANYCHAT NORMAL PAYMENT SEND FAILED — TRYING UTILITY FALLBACK:", {
-            customerId: customer.id,
-            platform: customer.platform,
-            paymentCurrency,
-            error: normalFacebookSendError,
+            // A timeout/network failure is ambiguous: the send may have
+            // succeeded upstream. Do not fallback and risk double collection.
+            if (!/\b3011\b|last interaction was over|without a message tag/i.test(normalFacebookSendError)) {
+              throw facebookSendError;
+            }
+            console.warn("MANYCHAT NORMAL PAYMENT SEND REJECTED — TRYING UTILITY:", {
+              jobId: job.id,
+              customerId: customer.id,
+              platform: customer.platform,
+              paymentCurrency,
+              error: normalFacebookSendError,
+            });
+          }
+        } else {
+          normalFacebookSendError = "NORMAL_MESSAGE_NOT_ATTEMPTED_OUTSIDE_CONFIRMED_WINDOW";
+          console.warn("GMR PAYMENT NORMAL SEND SKIPPED — UTILITY REQUIRED:", {
+            jobId: job.id, customerId: customer.id,
+            reason: messagingWindow.reason,
           });
         }
 
@@ -31415,7 +31473,7 @@ if (
               throw new Error(utilityPaymentFlowError);
             }
 
-            customerNotificationTransport = "manychat_utility";
+            customerNotificationTransport = "manychat_utility_api_accepted";
           } catch (utilityError) {
             utilityPaymentFlowError =
               utilityError?.message || String(utilityError);
@@ -31434,7 +31492,7 @@ if (
         // waiting-payment image fallback (/manychat inbound, V36).
         // Keep the payment notification and Utility fallback unchanged.
         // An ALREADY RUNNING ManyChat Flow must also be stopped in ManyChat.
-        if (customerNotificationTransport === "manychat_content") {
+        if (customerNotificationTransport === "manychat_content_api_accepted") {
           paymentSlipFlowStarted = false;
           paymentSlipFlowError = null;
           console.log("MANYCHAT PAYMENT IMAGE DATA COLLECTION SKIPPED:", {
@@ -31470,7 +31528,12 @@ if (
       });
 
       await updateLastBotMessage(customer.id, botReply);
+      // API acceptance is not a Messenger delivery receipt.
       customerNotified = true;
+      console.log("GMR PAYMENT NOTIFICATION API ACCEPTED — DELIVERY UNCONFIRMED:", {
+        jobId: job.id, customerId: customer.id,
+        transport: customerNotificationTransport,
+      });
     } catch (notifyError) {
       customerNotificationError =
         notifyError?.message || String(notifyError);
@@ -31567,6 +31630,10 @@ if (
       removedAt,
 
       customerNotified,
+      customerDeliveryConfirmed: false,
+      customerNotificationStatus: customerNotified
+        ? "API_ACCEPTED_DELIVERY_UNCONFIRMED"
+        : (shouldNotifyCustomer ? "NOT_ACCEPTED_OR_UNKNOWN" : "SUPPRESSED"),
 
       customerNotificationError,
 
