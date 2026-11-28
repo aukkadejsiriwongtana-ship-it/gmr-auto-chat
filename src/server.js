@@ -7,6 +7,7 @@ import {
 
 import {
   classifyCustomerImage,
+  getImageClassificationFailureCode,
 } from "./services/imageClassifierService.js";
 
 import {
@@ -19561,15 +19562,27 @@ await triggerHumanAttention({
     `UNHANDLED_MESSAGE_IN_STATE_${conversation.state}`,
 });
 
+// In a payment-waiting conversation, customer concerns must not be silently
+// ignored. Do not assert that a payment was received or reviews have returned.
+const isWaitingPaymentQuestion =
+  conversation.state === GMR_STATES.REMOVED_WAITING_PAYMENT &&
+  /(?:รีวิว|กลับมา|จ่าย|ชำระ|เงิน|โอน|สลิป|review|paid|payment|refund|charge)/i.test(
+    String(message || "")
+  );
+const handoffReply = isWaitingPaymentQuestion ? getCustomerText(
+  customer,
+  "ได้รับข้อความแล้วครับ ทีมงานจะตรวจสอบประวัติงานและการชำระเงินที่เกี่ยวข้อง แล้วแจ้งผลให้ทราบครับ",
+  "We've received your message. Our team will check the relevant case and payment records, then update you."
+) : null;
+
 return {
   ok: true,
   customerId: customer.id,
   stateBefore: conversation.state,
   stateAfter: conversation.state,
-  botReply: null,
+  botReply: handoffReply,
   softHandoff: true,
-  note:
-    "Human attention requested for unhandled state",
+  note: "Human attention requested for unhandled state",
 };
 }
 
@@ -26367,35 +26380,50 @@ async function processManychatPaymentSlipImage({
         classification: imageClassification?.type || null,
       };
     }
-    const retryText = getCustomerText(
+    // A classified non-slip is NOT a failed payment attempt. This image may
+    // contain a returning Google review; route it to a human, not payment approval.
+    const imageType = String(imageClassification?.type || "UNKNOWN");
+    const isReviewImage = ["REVIEW_SCREENSHOT", "MAP_SCREENSHOT"].includes(imageType);
+    console.log("MANYCHAT NON PAYMENT IMAGE ROUTED:", {
+      customerId: customer.id, platform, type: imageType,
+      pendingPaymentUnchanged: true,
+    });
+    try {
+      await pushTelegramSales([
+        "📷 GMR IMAGE — NOT A PAYMENT SLIP / CUSTOMER FOLLOW-UP",
+        `Customer: ${customer.display_name || "-"}`,
+        `Customer ID: ${customer.id}`,
+        `Platform: ${platform}`,
+        `Type (AI): ${imageType}`,
+        `Image URL: ${safeImageUrl}`,
+        "ตรวจภาพและประวัติงาน/รีวิวด้วยคน; ไม่เปลี่ยนสถานะ Payment",
+      ].join("\n"));
+    } catch (alertError) {
+      console.error("MANYCHAT NON PAYMENT IMAGE SALES ALERT FAILED:", alertError);
+    }
+    const replyText = isReviewImage ? getCustomerText(
       customer,
-      "รูปนี้ยังอ่านเป็นสลิปการชำระเงินไม่ได้ครับ รบกวนส่งรูปสลิปที่เห็นยอด วันที่ เวลา และผู้รับให้ชัดเจนอีกครั้งครับ",
-      "I couldn't read this as a payment slip. Please send a clear slip showing the amount, date, time, and recipient."
+      "ได้รับภาพรีวิวที่ส่งมาแล้วครับ ทีมงานจะตรวจสอบเทียบกับรายการที่เคยดำเนินการ และแจ้งผลให้ทราบครับ",
+      "We received the review screenshot. Our team will compare it with your previous cases and update you."
+    ) : getCustomerText(
+      customer,
+      "ได้รับรูปภาพแล้วครับ ทีมงานจะตรวจสอบเพิ่มเติมและแจ้งผลให้ทราบครับ",
+      "We've received your image. Our team will review it and update you."
     );
-
     try {
       await sendMessageToCustomer({
-        platform: customer.platform,
-        platformUserId: customer.platform_user_id,
-        text: retryText,
+        platform: customer.platform, platformUserId: customer.platform_user_id,
+        text: replyText,
       });
-      await saveMessage({
-        customerId: customer.id,
-        platform: customer.platform,
-        direction: "outbound",
-        messageType: "text",
-        messageText: retryText,
-      });
-      await updateLastBotMessage(customer.id, retryText);
+      await saveMessage({ customerId: customer.id, platform: customer.platform,
+        direction: "outbound", messageType: "text", messageText: replyText });
+      await updateLastBotMessage(customer.id, replyText);
     } catch (error) {
-      console.error("MANYCHAT INVALID SLIP REPLY FAILED:", error);
+      console.error("MANYCHAT NON PAYMENT IMAGE ACK FAILED:", error);
     }
-
     return {
-      ok: true,
-      handled: false,
-      reason: "NOT_PAYMENT_SLIP",
-      classification: imageClassification?.type || null,
+      ok: true, handled: true, needsReview: true,
+      reason: "NON_PAYMENT_IMAGE_HUMAN_REVIEW", classification: imageType,
     };
   }
 
@@ -27319,34 +27347,32 @@ app.post("/manychat/inbound", async (req, res) => {
               customerId: existingCustomer.id, platform,
               error: detail, stack: error?.stack || null,
             });
-            // Escalate to human review. Never verify payment on a failed image check.
+            // Classification failed: image type is UNKNOWN. Never label the
+            // upload as a slip or provide a Telegram payment-approval shortcut.
+            const failureCode = getImageClassificationFailureCode(error);
+            console.log("MANYCHAT IMAGE CLASSIFICATION HUMAN REVIEW:", {
+              customerId: existingCustomer.id, failureCode,
+            });
             try {
               await pushTelegramUpsales([
-                "⚠️ GMR PAYMENT SLIP — AUTO CHECK FAILED / MANUAL REVIEW REQUIRED",
+                "⚠️ GMR IMAGE — CLASSIFICATION UNAVAILABLE / HUMAN REVIEW",
                 `Customer: ${displayName || existingCustomer.display_name || "-"}`,
                 `Customer ID: ${existingCustomer.id}`,
                 `Platform: ${platform}`,
+                `Failure: ${failureCode}`,
                 `Error: ${detail}`,
-                "Image URL (may expire):", inboundImageUrl,
-                "ตรวจยอดเข้าจริงก่อนอนุมัติ ห้ามกด Verified โดยอ้างอิงเพียงรูป",
-                "",
-                "📋 วิธีดำเนินการเมื่อ AI TIMEOUT:",
-                "1) ตรวจยอดเงินจริงที่เข้าบัญชี KTC/ธนาคาร และเลขอ้างอิงธุรกรรม (ห้ามดูแค่รูป)",
-                "2) หากตรวจพบเงินเข้าแล้ว ให้ Reply แจ้งเตือนนี้ว่า: อนุมัติ",
-                "   การพิมพ์ อนุมัติ ถือว่าแอดมินรับรองว่าได้ตรวจเงินเข้าบัญชีจริงแล้ว (ไม่ใช่แค่ตรวจภาพ)",
-                "   หรือระบุเลขอ้างอิงด้วยคำสั่ง: ยืนยันชำระ 3500 BANKREF123456",
-                "3) ระบบรับคำสั่งเฉพาะ Admin ที่ได้รับสิทธิ์ และกรณีมี Job เดียวที่รอชำระ โดยใช้ยอดจาก Job อัตโนมัติ",
-                "4) หากมีหลายงาน/ยอดไม่ตรง/ไม่พบเงินเข้า ห้ามอนุมัติ ให้ตรวจในระบบงานแทน",
-                "หมายเหตุ: คำสั่ง ok ใช้กับบัตร PAYMENT ที่มี Payment ID เท่านั้น",
+                `Image URL (may expire): ${inboundImageUrl}`,
+                "ยังไม่ทราบว่ารูปเป็นสลิปหรือภาพรีวิว กรุณาตรวจประเภทภาพก่อน",
+                "ห้ามอนุมัติรับเงินจากภาพนี้โดยยังไม่ตรวจเงินเข้าจริงและอ้างอิง Job",
               ].join("\n"));
             } catch (alertError) {
-              console.error("MANYCHAT PAYMENT FALLBACK TELEGRAM ALERT FAILED:", alertError);
+              console.error("MANYCHAT IMAGE CLASSIFICATION ALERT FAILED:", alertError);
             }
             try {
               const pendingText = getCustomerText(
                 existingCustomer,
-                "ได้รับรูปสลิปแล้วครับ แต่ระบบยังตรวจสอบอัตโนมัติไม่สำเร็จ ทีมงานจะตรวจสอบเพิ่มเติมและแจ้งผลครับ",
-                "We received your payment slip, but automatic verification did not complete. Our team will review it and update you."
+                "ได้รับรูปภาพแล้วครับ แต่ระบบตรวจสอบประเภทภาพอัตโนมัติไม่สำเร็จ ทีมงานจะตรวจสอบเพิ่มเติมและแจ้งผลครับ",
+                "We've received your image, but automatic image classification was unavailable. Our team will review it and update you."
               );
               await sendMessageToCustomer({
                 platform: existingCustomer.platform,
@@ -27358,7 +27384,7 @@ app.post("/manychat/inbound", async (req, res) => {
                 messageType: "text", messageText: pendingText });
               await updateLastBotMessage(existingCustomer.id, pendingText);
             } catch (replyError) {
-              console.error("MANYCHAT PAYMENT FALLBACK CUSTOMER ACK FAILED:", replyError);
+              console.error("MANYCHAT IMAGE CLASSIFICATION CUSTOMER ACK FAILED:", replyError);
             }
             return res.status(200).json({
               ok: true, payment_slip_fallback: true, needs_manual_review: true,
