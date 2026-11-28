@@ -210,6 +210,17 @@ export function sanitizeImageClassification(parsed) {
   return result;
 }
 
+// Categorize API failures without interpreting the image as payment evidence.
+// No automatic request retries: an ambiguous image cannot verify a payment.
+export function getImageClassificationFailureCode(error) {
+  const status = Number(error?.status || error?.code || 0);
+  const msg = String(error?.message || error || "").toLowerCase();
+  if (status === 429 || /(?:^|\W)429(?:\W|$)|rate limit|tokens per min|tpm/.test(msg))
+    return "AI_RATE_LIMIT";
+  if (/timeout|timed out|abort/.test(msg)) return "AI_TIMEOUT";
+  return "AI_CLASSIFICATION_FAILED";
+}
+
 export async function classifyCustomerImage({
   buffer,
   contentType = "image/jpeg",
