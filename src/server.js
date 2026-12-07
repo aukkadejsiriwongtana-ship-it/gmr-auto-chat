@@ -12257,12 +12257,14 @@ function parseV2SalesOrderText(text) {
   }
 
   for (const line of nonUrlLines) {
-    const match = line.replace(/,/g, "").match(/(?:ราคา\s*[:=]?\s*)?\$?\s*(\d+(?:\.\d{1,2})?)\s*(THB|USD|บาท)?/i);
+    // Remove ONLY standalone work-type tokens before finding an amount.
+    // Otherwise /\d+/ accidentally reads the zero in "T0 4500" as price 0.
+    const priceLine = line.replace(/(^|\s)T[02](?=\s|$)/gi, "$1 ").trim();
+    const match = priceLine.replace(/,/g, "").match(/(?:^|\s)(?:ราคา\s*[:=]?\s*)?(\$?\s*\d+(?:\.\d{1,2})?)(?=\s|$)/i);
     if (!match) continue;
-    amount = Number(match[1]);
-    const token = String(match[2] || "").toUpperCase();
-    if (token === "USD" || line.includes("$")) currency = "USD";
-    else if (token === "THB" || /บาท/i.test(line)) currency = "THB";
+    amount = Number(match[1].replace(/[$\s]/g, ""));
+    if (/\bUSD\b/i.test(priceLine) || match[1].includes("$")) currency = "USD";
+    else if (/\bTHB\b|บาท/i.test(priceLine)) currency = "THB";
     break;
   }
 
@@ -12280,15 +12282,18 @@ function parseV2SalesOrderText(text) {
   for (const sourceLine of raw.split(/\r?\n/)) {
     const line = String(sourceLine || "").trim();
     if (!line || /^(?:FINAL|งาน|\/job)$/i.test(line)) continue;
-    const header = line.match(/^(?:ราคา\s*[:=]?\s*)?(\$?\d[\d,]*(?:\.\d{1,2})?)\s*(?:(USD|THB|บาท)\s*)?(T0|T2)(?:\s*(USD|THB|บาท))?$/i);
-    if (header) {
-      const p = Number(header[1].replace(/[$,]/g, ""));
-      const token = String(header[2] || header[4] || "").toUpperCase();
-      const c = token === "USD" || header[1].startsWith("$") ? "USD"
+    const priceFirst = line.match(/^(?:ราคา\s*[:=]?\s*)?(\$?\d[\d,]*(?:\.\d{1,2})?)\s*(?:(USD|THB|บาท)\s*)?(T0|T2)(?:\s*(USD|THB|บาท))?$/i);
+    const typeFirst = !priceFirst && line.match(/^(T0|T2)\s*(?:ราคา\s*[:=]?\s*)?(\$?\d[\d,]*(?:\.\d{1,2})?)(?:\s*(USD|THB|บาท))?$/i);
+    if (priceFirst || typeFirst) {
+      const priceText = priceFirst ? priceFirst[1] : typeFirst[2];
+      const workType = priceFirst ? priceFirst[3] : typeFirst[1];
+      const token = String(priceFirst ? (priceFirst[2] || priceFirst[4] || "") : (typeFirst[3] || "")).toUpperCase();
+      const p = Number(priceText.replace(/[$,]/g, ""));
+      const c = token === "USD" || priceText.startsWith("$") ? "USD"
         : token === "THB" || token === "บาท" ? "THB"
         : p >= 2500 ? "THB" : "USD";
       if (!Number.isFinite(p) || p <= 0) malformed = "INVALID_ITEM_PRICE";
-      activeBlock = { price: p, currency: c, workType: header[3].toUpperCase(), reviewUrls: [] };
+      activeBlock = { price: p, currency: c, workType: workType.toUpperCase(), reviewUrls: [] };
       blocks.push(activeBlock);
       continue;
     }
