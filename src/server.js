@@ -32198,6 +32198,26 @@ app.get(
 // → ไม่ถือว่า Review ถูกลบ
 // =========================================================
 
+// V2.2.58 — Atomic Review Monitor state guard.
+// Avoid reverting a job already confirmed removed or paid while an old
+// monitor request (started before the confirmation) is still running.
+async function updateProcessingJobFromMonitor(jobId, updates) {
+  const { data, error } = await supabase
+    .from("gmr_jobs")
+    .update(updates)
+    .eq("id", jobId)
+    .eq("status", "processing")
+    .is("removed_at", null)
+    .select("id")
+    .maybeSingle();
+  if (error) throw error;
+  if (!data) {
+    console.warn("REVIEW MONITOR STALE WRITE BLOCKED:", { jobId });
+    return false;
+  }
+  return true;
+}
+
 app.post(
   "/check-processing-reviews",
   async (req, res) => {
@@ -32458,7 +32478,7 @@ app.post(
 
         if (found) {
 
-          await updateJob(
+          const monitorUpdateApplied = await updateProcessingJobFromMonitor(
             job.id,
             {
               status:
@@ -32486,7 +32506,10 @@ app.post(
                 null,
             }
           );
-
+          if (!monitorUpdateApplied) {
+            results.push({ jobId: job.id, result: "STALE_WRITE_BLOCKED" });
+            continue;
+          }
 
           results.push({
             jobId:
@@ -32526,7 +32549,7 @@ app.post(
           removalKpiBatchCreated = true;
         }
 
-        await updateJob(
+        const monitorMissingUpdateApplied = await updateProcessingJobFromMonitor(
           job.id,
           {
             status:
@@ -32551,7 +32574,10 @@ app.post(
               null,
           }
         );
-
+        if (!monitorMissingUpdateApplied) {
+          results.push({ jobId: job.id, result: "STALE_WRITE_BLOCKED" });
+          continue;
+        }
 
         const customer =
           await getCustomerById(
